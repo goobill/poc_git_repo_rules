@@ -1,105 +1,89 @@
-# Databricks SQL team ownership POC
+# Azure Repos PRs • Folder ownership
 
-The [GitHub Actions workflow](.github/workflows/sql.yml) checks pull requests
-into `main`. Both Databricks jobs write to one catalog and schema.
+Two Azure DevOps project teams own SQL in a shared Databricks schema.
+The pipeline uses the existing teams. Changing team membership in Azure
+DevOps requires no edits to this repository.
 
-The workflow reads three optional GitHub Actions variables. `REVIEW_ORG`
-defaults to the repository owner. `TEAM_A_NAME` and `TEAM_B_NAME` default to
-`Team_A` and `Team_B`. Use the exact team display names, including spaces.
-Changing the names leaves the SQL paths and Databricks job keys unchanged.
-
-| Changed path | Required approval | Databricks job key |
+| Changed path | Required reviewers | Databricks job |
 | --- | --- | --- |
-| [Team A SQL](src/sql/team_a/) or [team_a.yml](resources/team_a.yml) | `TEAM_A_NAME` | `team_a_sql_transforms` |
-| [Team B SQL](src/sql/team_b/) or [team_b.yml](resources/team_b.yml) | `TEAM_B_NAME` | `team_b_sql_transforms` |
-| Both teams' paths, `.github/**` or `databricks.yml` | Both teams | Shared configuration |
+| `src/sql/team_a/**` or `resources/team_a.yml` | Team A | `team_a_sql_transforms` |
+| `src/sql/team_b/**` or `resources/team_b.yml` | Team B | `team_b_sql_transforms` |
+| Both sets of paths, `.ado/**`, `azure-pipelines.yml` or `databricks.yml` | Both teams | Shared configuration |
 
-## Main branch checks
+The pipeline parameters `teamA` and `teamB` default to `Team_A` and `Team_B`.
+Use existing Azure DevOps team names or IDs. `organizationUrl` defaults to
+`$(System.CollectionUri)` and must match the organization hosting the PR.
+Azure Repos rolls member votes up to their team. A member of both teams can
+represent both. Each team must have reviewers other than the PR author.
 
-- **Shared schema and SQL compatibility** scans the entire proposed merge
-  for duplicate table names and conflicting column definitions. It then
-  compares existing tables and columns against the base commit. Column
-  names are scoped to their table, so separate tables may each have an `id`.
-- **Team approvals** runs only after the schema check passes. It uses `git diff` on the test merge, including both sides
-  of a rename. It requests missing team reviews on non-draft PRs. Each
-  affected team must have a member whose latest decisive review approves
-  the current head commit. The author cannot approve their own PR.
-  Submitting or dismissing a review triggers a fresh check.
+Add transforms under the owning team's folder and reference them in that
+team's resource file. Use explicit output columns, unqualified table names
+and the shared catalog and schema parameters.
 
-The approval check reads [team membership](https://docs.github.com/en/rest/teams/members#list-team-members)
-with `ORG_MEMBERS_READ_TOKEN` (organization Members read). It also accepts
-an organization-specific secret such as `XYZ_MEMBERS_READ_TOKEN` for XYZ.
-It uses the repository token for PR reviews. It fails closed when team membership is
-unavailable, including fork PRs without secrets. No developer list is kept in Git.
+## Main branch validation
 
-Both job names must be required status checks on `main` to block merges.
-Requiring up-to-date branches ensures concurrent changes are checked together.
-The workflow reads the SQL policy and dependencies from `main`, which must
-already contain the two-team layout and checker.
+[azure-pipelines.yml](azure-pipelines.yml) runs on Azure DevOps Services with
+Azure Repos Git. It uses the organization and project of the running pipeline.
+Both steps run only for PR validation builds targeting `refs/heads/main`.
 
-## Write a transform
+1. The schema check compares Git's proposed merge against its target parent.
+   It scans all SQL files for duplicate table names and conflicting columns.
+   New tables and explicit output columns are allowed. Removing or moving
+   SQL files, renaming tables, altering existing expressions or changing
+   query inputs fails validation. The check is static and needs no warehouse.
+2. After a successful check, [reviewers.sh](.ado/reviewers.sh) verifies the PR
+   still matches the tested commits. It adds missing reviewers using
+   [az repos pr reviewer add --required true](https://learn.microsoft.com/en-us/cli/azure/repos/pr/reviewer#az-repos-pr-reviewer-add)
+   and confirms that Azure Repos marks them required. A green build means
+   assignment succeeded. Azure Repos enforces the votes at PR completion.
+   The script never casts votes or removes reviewers. A reviewer can remain
+   required if a later push reverts their files.
 
-Add a file under your team's folder. Use a unique, unqualified table name
-and explicit output columns. Add a SQL task with the relative file path
-and any dependencies to your team's YAML to run it.
+### Azure Repos prerequisites
 
-```sql
-USE CATALOG IDENTIFIER(:catalog);
-USE SCHEMA IDENTIFIER(:schema);
+- Establish this branch's layout and `.ado/` scripts on the baseline branch
+  before activating enforcement. Each build runs the policy scripts from
+  the target commit. Protect the pipeline YAML and restrict the build
+  identity's permissions, as Azure Pipelines evaluates YAML from the PR.
+- Use an automatic, required **Build validation** policy on `main` with no
+  path filter and immediate expiration when the target changes. Azure Repos
+  [uses branch policies for PR validation](https://learn.microsoft.com/en-us/azure/devops/pipelines/repos/azure-repos-git#pr-triggers).
+- Under [branch policies](https://learn.microsoft.com/en-us/azure/devops/repos/git/branch-policies),
+  disallow requestor approval and select **Reset all approval votes** on
+  source changes. Restrict policy bypass. Dynamically assigned reviewers
+  can be changed by users with sufficient access. For tamper-resistant
+  enforcement, protect reviewer assignments with a server-side policy.
+- The review step uses `System.AccessToken` through the Azure DevOps CLI
+  extension on the Microsoft-hosted Ubuntu agent. The build service needs
+  repository read access, **Contribute to pull requests**, and access to
+  resolve reviewer identities. No personal token is stored in the repository.
 
-CREATE OR REPLACE TABLE paid_orders USING DELTA AS
-SELECT order_id, order_date, amount
-FROM orders_clean
-WHERE status = 'paid';
-```
+## Local checks
 
-The [workflow](.github/workflows/sql.yml) runs the checker from the base commit
-against the proposed merge, without Databricks credentials. It checks all SQL
-files, including unchanged files in the other team's folder.
-
-- Add new tables or new named columns to an existing SELECT or explicit
-  CREATE TABLE column list. Table names are unique regardless of case.
-- Keep existing SQL paths, table names, column definitions, casts and expressions.
-  Renaming a file counts as deletion. Formatting and comments may change.
-- Use the shared catalog and schema setup shown above. The first task can
-  also create the schema as in [orders_raw.sql](src/sql/team_a/orders_raw.sql).
-  Wildcard outputs, dynamic table names, ALTER and DROP are rejected.
-- This is a conservative source check. You may add fields to named VALUES
-  rows. Existing query inputs, CTEs and filters must stay unchanged because
-  they can affect an existing output. It cannot detect changes to external data types
-  made outside Git or validate the live Databricks schema.
-
-## Run checks locally
+Use Python 3.13, Bash, Git and jq. The tests simulate the Azure CLI.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r .github/scripts/requirements.txt
+python -m pip install -r .ado/requirements.txt
 python -m unittest discover -s tests -v
-python .github/scripts/check_sql.py .
-# For the deletion and compatibility checks, supply a clean copy of main.
-python .github/scripts/check_sql.py . --base /path/to/main
+python .ado/check_sql.py .
+# Optionally compare with a clean checkout of the baseline.
+python .ado/check_sql.py . --base /path/to/main
 ```
 
-## Run the bundle
+## Databricks
 
-Use a Pro or Serverless warehouse and a dedicated schema. Both jobs
-**replace** their three example Delta tables on each run. Team A writes
-`orders_raw`, `orders_clean` and `orders_daily`. Team B uses the same names
-with a `team_b_` prefix.
+Use an existing SQL warehouse and a dedicated output schema. The example
+jobs replace their Delta tables on each run.
 
 ```sh
-databricks auth login --host https://your-workspace-host --profile poc-dev
 export DATABRICKS_CONFIG_PROFILE=poc-dev
 export BUNDLE_VAR_warehouse_id='your-warehouse-id'
 export BUNDLE_VAR_catalog='your_catalog'
 export BUNDLE_VAR_schema='poc_shared'
-
 databricks bundle validate -t dev --strict
 databricks bundle deploy -t dev
 databricks bundle run -t dev team_a_sql_transforms
 databricks bundle run -t dev team_b_sql_transforms
 ```
-
-The schema is a required bundle variable. If using `-t prod`, choose the
-production profile and output location explicitly before deploying.

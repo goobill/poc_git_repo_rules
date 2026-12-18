@@ -1,16 +1,11 @@
-import json
-import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / ".github/scripts"))
+sys.path.insert(0, str(ROOT / ".ado"))
 import check_sql
 
 HEADER = "USE CATALOG IDENTIFIER(:catalog); USE SCHEMA IDENTIFIER(:schema);\n"
@@ -104,117 +99,3 @@ class SQLPolicy(unittest.TestCase):
         self.assertIn("conflicting columns: id", errors)
         (self.b / "two.sql").write_text(HEADER + "CREATE TABLE customers (id STRING)")
         self.assertEqual(check_sql.check(self.root), [])
-
-
-class GitHubPolicy(unittest.TestCase):
-    """Exercise the actual shell steps with local Git and a simulated gh API."""
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        self.workflow = yaml.load((ROOT / ".github/workflows/sql.yml").read_text(), Loader=yaml.BaseLoader)
-        steps = self.workflow["jobs"]["reviews"]["steps"]
-        self.diff, self.approvals = (s["run"] for s in steps if "run" in s)
-
-    def test_main_only(self):
-        self.assertEqual(self.workflow["on"]["pull_request"]["branches"], ["main"])
-        self.assertIn("dismissed", self.workflow["on"]["pull_request_review"]["types"])
-        for job in self.workflow["jobs"].values():
-            self.assertEqual(job["if"], "github.event.pull_request.base.ref == 'main'")
-
-    def test_schema_before_reviews(self):
-        jobs = self.workflow["jobs"]
-        self.assertNotIn("needs", jobs["schema"])
-        self.assertEqual(jobs["reviews"]["needs"], "schema")
-
-    def git(self, *args):
-        return subprocess.check_output(
-            ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
-             "-c", "commit.gpgsign=false", *args], cwd=self.root, text=True).strip()
-
-    def test_paths(self):
-        self.git("init", "-q")
-        self.git("commit", "--allow-empty", "-qm", "base")
-        for old, path, a, b in [
-            (None, "README.md", False, False),
-            (None, "resources/team_a.yml", True, False),
-            (None, "resources/team_b.yml", False, True),
-            (None, "src/sql/team_a/sub/a b.sql", True, False),
-            ("src/sql/team_a/sub/a b.sql", "src/sql/team_b/new.sql", True, True),
-            ("src/sql/team_b/new.sql", None, False, True),
-            (None, "databricks.yml", True, True),
-        ]:
-            with self.subTest(path=path):
-                base = self.git("rev-parse", "HEAD")
-                if old:
-                    (self.root / old).unlink()
-                if path:
-                    dest = self.root / path
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text("example")
-                self.git("add", "-A")
-                self.git("commit", "-qm", "change")
-                output = self.root / "output"
-                output.write_text("")
-                env = dict(os.environ, RUNNER_TEMP=str(self.root), BASE_SHA=base, GITHUB_OUTPUT=str(output))
-                subprocess.run(["bash", "-c", self.diff], cwd=self.root, env=env, check=True)
-                self.assertEqual(output.read_text(), f"team_a={a}\nteam_b={b}\n".lower())
-
-    def reviews(self, records, need_b=True, event="pull_request_review",
-                org="XYZ", team_a="Team_A", team_b="Team_B"):
-        fake_gh = r"""
-        gh() {
-          case "$*" in
-            *requested_reviewers*) jq -r '.team_reviewers[]' >> requests ;;
-            *reviews*) echo "$REVIEWS" ;;
-            *orgs/XYZ/teams\?*) echo '[[{"name":"Team_A","slug":"team-a"}],[{"name":"Team_B","slug":"team_b"}]]' ;;
-            *orgs/acme/teams\?*) echo '[[{"name":"Data Ops","slug":"ops"},{"name":"BI","slug":"bi"}]]' ;;
-            *orgs/XYZ/teams/team-a/members*|*orgs/acme/teams/ops/members*) echo alice ;;
-            *orgs/XYZ/teams/team_b/members*|*orgs/acme/teams/bi/members*) echo bob ;;
-            *) return 2 ;;
-          esac
-        }
-        """
-        payload = self.root / "event.json"
-        payload.write_text('{"pull_request":{"draft":false,"requested_teams":[]}}')
-        reviews = [{"user": {"login": user}, "state": state, "commit_id": sha}
-                   for user, state, sha in records]
-        env = dict(os.environ, REVIEWS=json.dumps([reviews]), HEAD_SHA="new", AUTHOR="author",
-                   MEMBERS_TOKEN="test", GITHUB_REPOSITORY=f"{org}/test", PR_NUMBER="1",
-                   REVIEW_ORG=org, TEAM_A_NAME=team_a, TEAM_B_NAME=team_b,
-                   GITHUB_EVENT_NAME=event, GITHUB_EVENT_PATH=str(payload), RUNNER_TEMP=str(self.root),
-                   NEED_A="true", NEED_B=str(need_b).lower())
-        return subprocess.run(["bash", "-c", fake_gh + self.approvals], cwd=self.root,
-                              env=env, text=True, capture_output=True)
-
-    def test_approvals(self):
-        a = ("alice", "APPROVED", "new")
-        b = ("bob", "APPROVED", "new")
-        for records, need_b, passed in [
-            ([a], False, True), ([b], False, False), ([a], True, False),
-            ([a, b], True, True), ([a, b, ("alice", "COMMENTED", "new")], True, True),
-            ([("alice", "APPROVED", "old")], False, False),
-            ([a, ("alice", "CHANGES_REQUESTED", "new")], False, False),
-            ([a, ("alice", "DISMISSED", "new")], False, False),
-        ]:
-            with self.subTest(records=records):
-                result = self.reviews(records, need_b)
-                self.assertEqual(result.returncode, 0 if passed else 1, result.stderr)
-                if not passed:
-                    self.assertIn("Missing approval", result.stdout)
-
-    def test_request_missing_reviews(self):
-        result = self.reviews([], event="pull_request")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual((self.root / "requests").read_text().splitlines(), ["team-a", "team_b"])
-
-    def test_configurable_owners(self):
-        for key in ("REVIEW_ORG", "TEAM_A_NAME", "TEAM_B_NAME"):
-            self.assertIn(f"vars.{key}", self.workflow["env"][key])
-        result = self.reviews([("alice", "APPROVED", "new")], event="pull_request",
-                              org="acme", team_a="Data Ops", team_b="BI")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("Approved by acme/Data Ops", result.stdout)
-        self.assertIn("Missing approval from acme/BI", result.stdout)
-        self.assertEqual((self.root / "requests").read_text().splitlines(), ["bi"])
