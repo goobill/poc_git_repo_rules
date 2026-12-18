@@ -1,41 +1,46 @@
-# Databricks SQL team ownership POC
+# Databricks SQL file creator approval POC
 
-The [GitHub Actions workflow](.github/workflows/sql.yml) checks pull requests
-into `main`. Both Databricks jobs write to one catalog and schema.
-
-The workflow reads three optional GitHub Actions variables. `REVIEW_ORG`
-defaults to the repository owner. `TEAM_A_NAME` and `TEAM_B_NAME` default to
-`Team_A` and `Team_B`. Use the exact team display names, including spaces.
-Changing the names leaves the SQL paths and Databricks job keys unchanged.
-
-| Changed path | Required approval | Databricks job key |
-| --- | --- | --- |
-| [Team A SQL](src/sql/team_a/) or [team_a.yml](resources/team_a.yml) | `TEAM_A_NAME` | `team_a_sql_transforms` |
-| [Team B SQL](src/sql/team_b/) or [team_b.yml](resources/team_b.yml) | `TEAM_B_NAME` | `team_b_sql_transforms` |
-| Both teams' paths, `.github/**` or `databricks.yml` | Both teams | Shared configuration |
+The [workflow](.github/workflows/sql.yml) checks pull requests into `main`.
+The SQL folders and job files still separate the two Databricks jobs, which
+write to the same catalog and schema. Reviewers are determined per file
+across the entire repository.
 
 ## Main branch checks
 
-- **Shared schema and SQL compatibility** scans the entire proposed merge
-  for duplicate table names and conflicting column definitions. It then
-  compares existing tables and columns against the base commit. Column
-  names are scoped to their table, so separate tables may each have an `id`.
-- **Team approvals** runs only after the schema check passes. It uses `git diff` on the test merge, including both sides
-  of a rename. It requests missing team reviews on non-draft PRs. Each
-  affected team must have a member whose latest decisive review approves
-  the current head commit. The author cannot approve their own PR.
-  Submitting or dismissing a review triggers a fresh check.
+1. **Shared schema and SQL compatibility** checks all proposed SQL files for
+   duplicate table names and conflicting column definitions, then compares
+   the proposed schema with the base commit.
+2. **File creator approvals** runs after the schema check passes. It requests
+   each missing review on non-draft PRs. Every creator of a changed existing
+   file must approve the current PR head commit. A new push requires fresh
+   approvals. A later request for changes or dismissal invalidates approval.
 
-The approval check reads [team membership](https://docs.github.com/en/rest/teams/members#list-team-members)
-with `ORG_MEMBERS_READ_TOKEN` (organization Members read). It also accepts
-an organization-specific secret such as `XYZ_MEMBERS_READ_TOKEN` for XYZ.
-It uses the repository token for PR reviews. It fails closed when team membership is
-unavailable, including fork PRs without secrets. No developer list is kept in Git.
+For example, if Alice created a SQL file and Bob created its job YAML,
+a PR touching both requires Alice and Bob. One approval covers all files
+created by that person. **Someone other than Alice or Bob must open that PR.**
+[GitHub prevents PR authors from approving their own PRs](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/approving-a-pull-request-with-required-reviews).
+This policy has no self-approval or team fallback.
 
-Both job names must be required status checks on `main` to block merges.
-Requiring up-to-date branches ensures concurrent changes are checked together.
-The workflow reads the SQL policy and dependencies from `main`, which must
-already contain the two-team layout and checker.
+## How the workflow identifies creators
+
+- Git compares the proposed merge to the base SHA. Existing files include
+  edits, deletions and the original side of a rename. New files have no
+  prior creator to approve their addition.
+- The workflow searches the base history for the commit that introduced
+  the file. It follows renames detected by Git across full commits.
+  Copies start their own history. Heavy rewrites can prevent rename detection.
+- The [GitHub commit API](https://docs.github.com/en/rest/commits/commits#get-a-commit)
+  links the creation commit's author to a GitHub account. Review checks
+  compare numeric user IDs. A missing account or bot author blocks the check.
+  Squashing or rewriting history can change which author Git records.
+- The workflow uses the repository token to read commits and reviews and
+  request reviewers. It needs no organization membership token. Fork PRs
+  with read-only tokens may require manual review requests.
+
+Require both job names on `main` for merge enforcement. Keep branches up to
+date so concurrent schema changes are checked together. The SQL checker and
+two-folder layout must already be present on `main`, since the schema job
+reads the policy from the base commit.
 
 ## Write a transform
 

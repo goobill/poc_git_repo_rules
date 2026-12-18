@@ -10,11 +10,6 @@ on:
 permissions:
   contents: read
 
-env:
-  REVIEW_ORG: ${{ vars.REVIEW_ORG || github.repository_owner }}
-  TEAM_A_NAME: ${{ vars.TEAM_A_NAME || 'Team_A' }}
-  TEAM_B_NAME: ${{ vars.TEAM_B_NAME || 'Team_B' }}
-
 concurrency:
   group: sql-policy-${{ github.event.pull_request.number }}-${{ github.event.pull_request.base.ref }}
   cancel-in-progress: true
@@ -46,91 +41,116 @@ jobs:
         run: python baseline/.github/scripts/check_sql.py proposed --base baseline
 
   reviews:
-    name: Team approvals
+    name: File creator approvals
     needs: schema
     if: github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: write
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Identify owners from the merged file changes
-        id: owners
+      - name: Find existing files changed by the proposed merge
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          # The checkout is GitHub's test merge. Include both sides of renames.
-          git diff --no-renames --name-only -z "$BASE_SHA" HEAD -- > "$RUNNER_TEMP/paths"
-          team_a=false
-          team_b=false
-          while IFS= read -r -d '' path; do
-            case "$path" in
-              src/sql/team_a/*|resources/team_a.yml) team_a=true ;;
-              src/sql/team_b/*|resources/team_b.yml) team_b=true ;;
-              .github/*|databricks.yml) team_a=true; team_b=true ;;
-            esac
-          done < "$RUNNER_TEMP/paths"
-          echo "team_a=$team_a" >> "$GITHUB_OUTPUT"
-          echo "team_b=$team_b" >> "$GITHUB_OUTPUT"
+          # Exclude additions. A rename still requires the old path's creator.
+          git diff --no-renames --diff-filter=MDT --name-only -z "$BASE_SHA" HEAD -- > "$RUNNER_TEMP/paths"
 
-      - name: Verify approvals from the affected teams
-        if: steps.owners.outputs.team_a == 'true' || steps.owners.outputs.team_b == 'true'
+      - name: Request and verify each original creator's approval
         env:
-          NEED_A: ${{ steps.owners.outputs.team_a }}
-          NEED_B: ${{ steps.owners.outputs.team_b }}
           GH_TOKEN: ${{ github.token }}
-          MEMBERS_TOKEN: ${{ secrets.ORG_MEMBERS_READ_TOKEN || secrets[format('{0}_MEMBERS_READ_TOKEN', env.REVIEW_ORG)] }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          AUTHOR: ${{ github.event.pull_request.user.login }}
         shell: bash
         run: |
           set -euo pipefail
-          : "${MEMBERS_TOKEN:?ORG_MEMBERS_READ_TOKEN must have read access to organization members}"
-          pr="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
-          # Reviews arrive oldest first. A comment does not cancel an approval.
-          gh api --paginate --slurp "$pr/reviews?per_page=100" |
-            jq -r --arg sha "$HEAD_SHA" --arg author "$AUTHOR" '
-              reduce (.[][] | select(.user.login != null and .user.login != $author)
-                | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))
-                as $r ({}; .[$r.user.login] = $r)
-              | .[] | select(.state == "APPROVED" and .commit_id == $sha) | .user.login
-            ' > "$RUNNER_TEMP/approvers"
+          python3 -I - <<'PY'
+          import functools
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
 
-          # Resolve GitHub slugs from the existing team names.
-          teams=$(GH_TOKEN="$MEMBERS_TOKEN" gh api --paginate --slurp "orgs/$REVIEW_ORG/teams?per_page=100" |
-            jq -c 'map(.[]) | map({key: .name, value: .slug}) | from_entries')
-          required=()
-          if [[ "$NEED_A" == true ]]; then required+=("$TEAM_A_NAME"); fi
-          if [[ "$NEED_B" == true ]]; then required+=("$TEAM_B_NAME"); fi
+          pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
+          repo = "repos/" + os.environ["GITHUB_REPOSITORY"]
+          base = pr["base"]["sha"]
+          endpoint = f"{repo}/pulls/{pr['number']}"
 
-          missing=0
-          for team in "${required[@]}"; do
-            slug=$(jq -er --arg team "$team" --arg org "$REVIEW_ORG" \
-              '.[$team] // error("Cannot find " + $org + "/" + $team)' <<< "$teams")
-            GH_TOKEN="$MEMBERS_TOKEN" gh api --paginate "orgs/$REVIEW_ORG/teams/$slug/members?per_page=100" \
-              --jq '.[].login' > "$RUNNER_TEMP/members"
-            if grep -Fxiqf "$RUNNER_TEMP/approvers" "$RUNNER_TEMP/members"; then
-              echo "Approved by $REVIEW_ORG/$team"
-              continue
-            fi
-            echo "::error::Missing approval from $REVIEW_ORG/$team for the current commit"
-            missing=1
-            if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
-               jq -e --arg slug "$slug" '
-                 .pull_request | (.draft == false and
-                   all(.requested_teams[]?; .slug != $slug))
-               ' "$GITHUB_EVENT_PATH" > /dev/null; then
-              jq -n --arg slug "$slug" '{team_reviewers: [$slug]}' |
-                gh api --method POST "$pr/requested_reviewers" --input - > /dev/null
-            fi
-          done
-          exit "$missing"
+          def git(*args):
+              return subprocess.check_output(["git", "--literal-pathspecs", *args])
+
+          @functools.cache
+          def renames(commit):
+              # Inspect the full commit so copied files keep their own creation commit.
+              fields = git("diff-tree", "--root", "--no-commit-id", "-r", "--find-renames",
+                           "--diff-filter=R", "--name-status", "-z", commit).split(b"\0")
+              return {new: old for old, new in zip(fields[1::3], fields[2::3])}
+
+          def creation_commit(path):
+              revision = base
+              while True:
+                  commit = git("log", "--no-renames", "--diff-filter=A", "-1", "--format=%H",
+                               revision, "--", path).decode().strip()
+                  if not commit:
+                      sys.exit(f"Cannot find the creation commit for {path!r}")
+                  previous = renames(commit).get(path)
+                  if previous is None:
+                      return commit
+                  revision, path = commit + "^", previous
+
+          @functools.cache
+          def creator(commit):
+              data = subprocess.check_output(["gh", "api", f"{repo}/commits/{commit}", "--jq", ".author"])
+              user = json.loads(data or b"null")
+              if not user or user.get("type") != "User":
+                  sys.exit(f"Creation commit {commit} has no linked human GitHub author")
+              return user["id"], user["login"]
+
+          required = {}
+          for path in (Path(os.environ["RUNNER_TEMP"]) / "paths").read_bytes().split(b"\0"):
+              if path:
+                  uid, login = creator(creation_commit(path))
+                  required[uid] = login
+                  print(f"{os.fsdecode(path)!r} requires @{login}")
+
+          if not required:
+              print("No existing files changed")
+              sys.exit(0)
+
+          pages = json.loads(subprocess.check_output([
+              "gh", "api", "--paginate", "--slurp", endpoint + "/reviews?per_page=100"
+          ]))
+          # The reviews API returns chronological pages. Ignore non-decisive comments.
+          latest = {}
+          for page in pages:
+              for review in page:
+                  if review.get("user") and review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                      latest[review["user"]["id"]] = review
+
+          pending = {user["id"] for user in pr.get("requested_reviewers", [])}
+          request = []
+          failed = False
+          for uid, login in required.items():
+              review = latest.get(uid, {})
+              if uid == pr["user"]["id"]:
+                  print(f"::error::@{login} created a changed file. Someone else must open this PR.")
+                  failed = True
+              elif review.get("state") != "APPROVED" or review.get("commit_id") != pr["head"]["sha"]:
+                  print(f"::error::Waiting for @{login} to approve the current commit")
+                  failed = True
+                  if uid not in pending:
+                      request.append(login)
+
+          if request and not pr["draft"] and os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              subprocess.run(["gh", "api", "--method", "POST", endpoint + "/requested_reviewers",
+                              "--input", "-", "--silent"], input=json.dumps({"reviewers": request}),
+                             text=True, check=True)
+          sys.exit(int(failed))
+          PY
