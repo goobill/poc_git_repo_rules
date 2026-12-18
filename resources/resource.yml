@@ -1,7 +1,7 @@
 resources:
   jobs:
-    team_a_sql_transforms:
-      name: ${bundle.name}_team_a_sql_transforms
+    sql_transforms:
+      name: ${bundle.name}_sql_transforms
       max_concurrent_runs: 1
       parameters:
         - name: catalog
@@ -14,7 +14,7 @@ resources:
           sql_task:
             warehouse_id: ${var.warehouse_id}
             file:
-              path: ../src/sql/team_a/orders_raw.sql
+              path: ../src/sql/orders_raw.sql
 
         - task_key: orders_clean
           depends_on:
@@ -22,7 +22,7 @@ resources:
           sql_task:
             warehouse_id: ${var.warehouse_id}
             file:
-              path: ../src/sql/team_a/orders_clean.sql
+              path: ../src/sql/orders_clean.sql
 
         - task_key: orders_daily
           depends_on:
@@ -30,4 +30,4 @@ resources:
           sql_task:
             warehouse_id: ${var.warehouse_id}
             file:
-              path: ../src/sql/team_a/orders_daily.sql
+              path: ../src/sql/orders_daily.sql

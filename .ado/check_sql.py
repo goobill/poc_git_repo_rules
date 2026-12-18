@@ -9,7 +9,6 @@ import yaml
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
-TEAMS = ("team_a", "team_b")
 DIALECT = "databricks"
 
 
@@ -117,8 +116,8 @@ def sql_files(root):
 def inventory(root, paths, errors):
     tables = {}
     for path in sorted(paths):
-        if path.parts[:2] != ("src", "sql") or len(path.parts) < 4 or path.parts[2] not in TEAMS:
-            errors.append(f"{path}: SQL must be under src/sql/team_a or src/sql/team_b")
+        if path.parts[:2] != ("src", "sql"):
+            errors.append(f"{path}: SQL must be under src/sql/")
             continue
         try:
             if (root / path).is_symlink():
@@ -141,21 +140,18 @@ def inventory(root, paths, errors):
 
 
 def check_resources(root, paths, errors):
-    expected = {root / "resources" / f"{team}.yml" for team in TEAMS}
-    for path in sorted(set((root / "resources").glob("*.yml")) - expected):
-        errors.append(f"{path}: use the owning team's resource file")
-    for team in TEAMS:
-        path = root / "resources" / f"{team}.yml"
+    resources = sorted((root / "resources").glob("*.yml"))
+    if not resources:
+        errors.append("No SQL job resource found")
+    for path in resources:
         try:
             if path.is_symlink():
                 raise ValueError("resource symlinks are not allowed")
             document = yaml.safe_load(path.read_text())
             if set(document) != {"resources"} or set(document["resources"]) != {"jobs"}:
-                raise ValueError("team files must only define jobs")
+                raise ValueError("resource files must only define jobs")
             jobs = document["resources"]["jobs"]
             for key, job in jobs.items():
-                if not key.startswith(team + "_"):
-                    raise ValueError(f"{key}: prefix job keys with {team}_")
                 params = {p["name"]: p["default"] for p in job["parameters"]}
                 for name in ("catalog", "schema"):
                     if params.get(name) != "${var." + name + "}":
@@ -164,14 +160,14 @@ def check_resources(root, paths, errors):
                     sql = task["sql_task"]
                     file = sql["file"]
                     ref = file["path"]
-                    prefix = f"../src/sql/{team}/"
+                    prefix = "../src/sql/"
                     if (not ref.startswith(prefix) or Path(ref[3:]) not in paths
                             or file.get("source", "WORKSPACE") != "WORKSPACE"):
                         raise ValueError(f"{ref}: expected a SQL file under {prefix}")
                     if {"catalog", "schema"} & sql.get("parameters", {}).keys():
                         raise ValueError("do not override catalog or schema on a task")
         except (OSError, ValueError, TypeError, AttributeError, KeyError, yaml.YAMLError) as error:
-            errors.append(f"{path}: invalid team resource: {error}")
+            errors.append(f"{path}: invalid resource: {error}")
 
 
 def check(root, base=None):

@@ -1,0 +1,42 @@
+# Azure Repos runs this pipeline through the main branch's build validation policy.
+trigger: none
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+jobs:
+  - job: ValidateSQL
+    displayName: Check shared schema and require reviewers
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), eq(variables['System.PullRequest.TargetBranch'], 'refs/heads/main'))
+    steps:
+      - checkout: self
+        fetchDepth: 0
+        fetchTags: false
+        persistCredentials: false
+
+      - task: UsePythonVersion@0
+        inputs:
+          versionSpec: '3.13'
+
+      - bash: |
+          set -euo pipefail
+          # Use the target parent of the exact merge under test, even if main advances.
+          base=$(git rev-parse HEAD^1)
+          source=$(git rev-parse HEAD^2)
+          [[ "$source" == "$SYSTEM_PULLREQUEST_SOURCECOMMITID" ]] || exit 1
+          baseline="$AGENT_TEMPDIRECTORY/main"
+          mkdir -p "$baseline"
+          git archive "$base" | tar -x -C "$baseline"
+          python -m pip install -r "$baseline/.ado/requirements.txt"
+          python -I "$baseline/.ado/check_sql.py" . --base "$baseline"
+        displayName: Check all SQL and compare with main
+
+      - bash: |
+          set -euo pipefail
+          export BASE_SHA=$(git rev-parse HEAD^1)
+          git diff --no-renames --diff-filter=MDT --name-only -z "$BASE_SHA" HEAD -- |
+            bash "$AGENT_TEMPDIRECTORY/main/.ado/reviewers.sh"
+        displayName: Require the original creators of changed files
+        env:
+          AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
