@@ -1,0 +1,7 @@
+.databricks/
+.databrickscfg
+.env
+.env.*
+!.env.example
+scratch/
+.DS_Store

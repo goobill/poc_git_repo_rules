@@ -1,0 +1,28 @@
+bundle:
+  name: poc_git_repo_rules
+  uuid: fe2cdb08-f04d-4c79-aa91-97652afe7394
+
+include:
+  - resources/*.yml
+
+variables:
+  warehouse_id:
+    description: ID of an existing Databricks SQL warehouse
+  catalog:
+    description: Existing Unity Catalog catalog for the output tables
+  schema:
+    description: Schema for the output tables
+
+targets:
+  dev:
+    default: true
+    mode: development
+    variables:
+      schema: ${bundle.name}_${workspace.current_user.short_name}
+
+  prod:
+    mode: production
+    workspace:
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      schema: ${bundle.name}
