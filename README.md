@@ -26,7 +26,7 @@ This policy has no self-approval or team fallback.
 - Git compares the proposed merge to the base SHA. Existing files include
   edits, deletions and the original side of a rename. New files have no
   prior creator to approve their addition.
-- The workflow searches the base history for the commit that introduced
+- The [creator check](.github/scripts/check_creators.sh) searches the base history for the commit that introduced
   the file. It follows renames detected by Git across full commits.
   Copies start their own history. Heavy rewrites can prevent rename detection.
 - The [GitHub commit API](https://docs.github.com/en/rest/commits/commits#get-a-commit)
@@ -38,9 +38,9 @@ This policy has no self-approval or team fallback.
   with read-only tokens may require manual review requests.
 
 Require both job names on `main` for merge enforcement. Keep branches up to
-date so concurrent schema changes are checked together. The SQL checker and
-two-folder layout must already be present on `main`, since the schema job
-reads the policy from the base commit.
+date so concurrent schema changes are checked together. Both checks run the
+scripts from the base commit. The two-folder layout and both policy scripts
+must already be present on `main`.
 
 ## Write a transform
 

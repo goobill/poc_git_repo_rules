@@ -35,9 +35,7 @@ jobs:
           python-version: '3.13'
       - name: Install the SQL parser from main
         run: python -m pip install -r baseline/.github/scripts/requirements.txt
-      - name: Check all SQL files for table and column clashes
-        run: python baseline/.github/scripts/check_sql.py proposed
-      - name: Reject SQL deletions and incompatible column changes since main
+      - name: Check the shared schema and compare with main
         run: python baseline/.github/scripts/check_sql.py proposed --base baseline
 
   reviews:
@@ -55,102 +53,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Find existing files changed by the proposed merge
+      - name: Request and verify file creator approvals
         env:
+          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
-          set -euo pipefail
-          # Exclude additions. A rename still requires the old path's creator.
-          git diff --no-renames --diff-filter=MDT --name-only -z "$BASE_SHA" HEAD -- > "$RUNNER_TEMP/paths"
-
-      - name: Request and verify each original creator's approval
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -I - <<'PY'
-          import functools
-          import json
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
-          repo = "repos/" + os.environ["GITHUB_REPOSITORY"]
-          base = pr["base"]["sha"]
-          endpoint = f"{repo}/pulls/{pr['number']}"
-
-          def git(*args):
-              return subprocess.check_output(["git", "--literal-pathspecs", *args])
-
-          @functools.cache
-          def renames(commit):
-              # Inspect the full commit so copied files keep their own creation commit.
-              fields = git("diff-tree", "--root", "--no-commit-id", "-r", "--find-renames",
-                           "--diff-filter=R", "--name-status", "-z", commit).split(b"\0")
-              return {new: old for old, new in zip(fields[1::3], fields[2::3])}
-
-          def creation_commit(path):
-              revision = base
-              while True:
-                  commit = git("log", "--no-renames", "--diff-filter=A", "-1", "--format=%H",
-                               revision, "--", path).decode().strip()
-                  if not commit:
-                      sys.exit(f"Cannot find the creation commit for {path!r}")
-                  previous = renames(commit).get(path)
-                  if previous is None:
-                      return commit
-                  revision, path = commit + "^", previous
-
-          @functools.cache
-          def creator(commit):
-              data = subprocess.check_output(["gh", "api", f"{repo}/commits/{commit}", "--jq", ".author"])
-              user = json.loads(data or b"null")
-              if not user or user.get("type") != "User":
-                  sys.exit(f"Creation commit {commit} has no linked human GitHub author")
-              return user["id"], user["login"]
-
-          required = {}
-          for path in (Path(os.environ["RUNNER_TEMP"]) / "paths").read_bytes().split(b"\0"):
-              if path:
-                  uid, login = creator(creation_commit(path))
-                  required[uid] = login
-                  print(f"{os.fsdecode(path)!r} requires @{login}")
-
-          if not required:
-              print("No existing files changed")
-              sys.exit(0)
-
-          pages = json.loads(subprocess.check_output([
-              "gh", "api", "--paginate", "--slurp", endpoint + "/reviews?per_page=100"
-          ]))
-          # The reviews API returns chronological pages. Ignore non-decisive comments.
-          latest = {}
-          for page in pages:
-              for review in page:
-                  if review.get("user") and review["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-                      latest[review["user"]["id"]] = review
-
-          pending = {user["id"] for user in pr.get("requested_reviewers", [])}
-          request = []
-          failed = False
-          for uid, login in required.items():
-              review = latest.get(uid, {})
-              if uid == pr["user"]["id"]:
-                  print(f"::error::@{login} created a changed file. Someone else must open this PR.")
-                  failed = True
-              elif review.get("state") != "APPROVED" or review.get("commit_id") != pr["head"]["sha"]:
-                  print(f"::error::Waiting for @{login} to approve the current commit")
-                  failed = True
-                  if uid not in pending:
-                      request.append(login)
-
-          if request and not pr["draft"] and os.environ["GITHUB_EVENT_NAME"] == "pull_request":
-              subprocess.run(["gh", "api", "--method", "POST", endpoint + "/requested_reviewers",
-                              "--input", "-", "--silent"], input=json.dumps({"reviewers": request}),
-                             text=True, check=True)
-          sys.exit(int(failed))
-          PY
+          # Use the trusted policy from main. Renames require the original path's owner.
+          git show "$BASE_SHA:.github/scripts/check_creators.sh" > "$RUNNER_TEMP/check_creators.sh"
+          git diff --no-renames --diff-filter=MDT --name-only -z "$BASE_SHA" HEAD -- |
+            bash "$RUNNER_TEMP/check_creators.sh"

@@ -123,20 +123,24 @@ import json, os, sys
 from pathlib import Path
 
 data = json.loads(os.environ["MOCK_API"])
+if sys.argv[1:3] == ["pr", "edit"]:
+    assert sys.argv[3:7] == ["1", "--repo", "XYZ/test", "--add-reviewer"]
+    Path(os.environ["RUNNER_TEMP"], "request").write_text(sys.argv[7])
+    sys.exit(0)
 route = next(arg for arg in sys.argv if arg.startswith("repos/"))
 if "/commits/" in route:
-    print(json.dumps(data["authors"][route.split("/")[-1]]))
+    print(json.dumps({"author": data["authors"][route.split("/")[-1]]}))
 elif route.endswith("/reviews?per_page=100"):
     print(json.dumps(data["reviews"]))
-elif route.endswith("/requested_reviewers") and "POST" in sys.argv:
-    Path(os.environ["RUNNER_TEMP"], "request").write_text(sys.stdin.read())
 else:
     sys.exit("Unexpected API call: " + route)
 """)
         mock.chmod(0o755)
         self.workflow = yaml.load((ROOT / ".github/workflows/sql.yml").read_text(), Loader=yaml.BaseLoader)
         steps = self.workflow["jobs"]["reviews"]["steps"]
-        self.diff, self.approvals = (s["run"] for s in steps if "run" in s)
+        self.approvals = steps[-1]["run"]
+        script = ".github/scripts/check_creators.sh"
+        self.commit("alice", {script: (ROOT / script).read_text()})
 
     def test_main_only(self):
         self.assertEqual(self.workflow["on"]["pull_request"]["branches"], ["main"])
@@ -186,10 +190,9 @@ else:
                    PATH=str(self.temp) + os.pathsep + os.environ["PATH"])
         request = self.temp / "request"
         request.unlink(missing_ok=True)
-        subprocess.run(["bash", "-c", self.diff], cwd=self.root, env=env, check=True)
-        result = subprocess.run(["bash", "-c", self.approvals], cwd=self.root, env=env,
-                                text=True, capture_output=True)
-        self.requested = json.loads(request.read_text())["reviewers"] if request.exists() else []
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", self.approvals],
+                                cwd=self.root, env=env, text=True, capture_output=True)
+        self.requested = request.read_text().split(",") if request.exists() else []
         return result
 
     def test_creator_not_last_editor(self):
@@ -209,7 +212,7 @@ else:
         self.commit("carol", {"renamed": "edited", "copy": "edited copy"})
         result = self.run_policy(base, [("alice", "APPROVED", None)])
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("'renamed' requires @alice", result.stdout)
+        self.assertIn("renamed requires @alice", result.stderr)
         self.assertEqual(self.requested, ["bob"])
         result = self.run_policy(base, [("alice", "APPROVED", None), ("bob", "APPROVED", None)])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -219,6 +222,12 @@ else:
         self.commit("carol", {"new": "new"})
         self.assertEqual(self.run_policy(base).returncode, 0)
         self.commit("carol", {"resources/team_a.yml": None})
+        self.assertEqual(self.run_policy(base).returncode, 1)
+        self.assertEqual(self.requested, ["alice"])
+
+    def test_policy_comes_from_base(self):
+        base = self.git("rev-parse", "HEAD")
+        self.commit("carol", {".github/scripts/check_creators.sh": "exit 0"})
         self.assertEqual(self.run_policy(base).returncode, 1)
         self.assertEqual(self.requested, ["alice"])
 
@@ -235,7 +244,7 @@ else:
         self.authors[base] = None
         self.commit("carol", {"README.md": "y"})
         result = self.run_policy(base)
-        self.assertEqual(result.returncode, 1)
+        self.assertNotEqual(result.returncode, 0)
         self.assertIn("no linked human", result.stderr)
 
     def test_latest_approval_for_current_commit(self):
@@ -260,3 +269,11 @@ else:
             result = self.run_policy(base, **kwargs)
             self.assertEqual(result.returncode, 1)
             self.assertFalse(self.requested)
+
+    def test_batch_requests_once_per_creator(self):
+        self.commit("alice", {"a": "one", "b": "two"})
+        base = self.commit("bob", {"c": "three"})
+        self.commit("carol", {"a": "four", "b": "five", "c": "six"})
+        result = self.run_policy(base)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertCountEqual(self.requested, ["alice", "bob"])
