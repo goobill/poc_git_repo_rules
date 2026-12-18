@@ -11,18 +11,14 @@ variables:
   catalog:
     description: Existing Unity Catalog catalog for the output tables
   schema:
-    description: Schema for the output tables
+    description: Shared output schema for both teams
 
 targets:
   dev:
     default: true
     mode: development
-    variables:
-      schema: ${bundle.name}_${workspace.current_user.short_name}
 
   prod:
     mode: production
     workspace:
       root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
-    variables:
-      schema: ${bundle.name}

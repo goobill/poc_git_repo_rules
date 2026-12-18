@@ -5,3 +5,5 @@
 !.env.example
 scratch/
 .DS_Store
+.venv/
+__pycache__/

@@ -4,7 +4,12 @@ USE SCHEMA IDENTIFIER(:schema);
 
 -- Replace the sample rows with a query against your source.
 CREATE OR REPLACE TABLE orders_raw USING DELTA AS
-SELECT * FROM VALUES
+SELECT
+  order_id,
+  order_date,
+  status,
+  CAST(amount AS DECIMAL(18, 2)) AS amount
+FROM VALUES
   (101, DATE '2026-01-01', 'paid',      12.50),
   (102, DATE '2026-01-01', ' PAID ',    7.50),
   (103, DATE '2026-01-02', 'cancelled', 5.00),
